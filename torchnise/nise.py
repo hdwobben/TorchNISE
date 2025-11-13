@@ -27,7 +27,7 @@ from torchnise.absorption import (
 from torchnise.fft_noise_gen import gen_noise
 
 def nise_propagate(hfull, realizations, psi0, total_time, dt, temperature,
-                   save_interval=1, t_correction="None", device="cpu",
+                   save_interval=1, t_correction="None", reorg=None, device="cpu",
                    save_u=False, save_coherence=False, mlnise_inputs=None,
                    mlnise_model=None,use_h5=False,constant_v=False,site_noise=None,
                    v_time_dependent=None, v_dt=None):
@@ -103,18 +103,35 @@ def nise_propagate(hfull, realizations, psi0, total_time, dt, temperature,
         else:
             coh_loc = torch.zeros((realizations, total_steps_saved, n_sites,
                                n_sites), device="cpu", dtype=torch.complex64)
+
+    psi0 = psi0.repeat(realizations, 1)
+    psi0 = psi0.unsqueeze(-1)
+    pop = (psi0[:, :, 0] ** 2).cpu()
+
     #grab the 0th timestep
     #[all realizations : 0th timestep  : all sites : all sites]
+    if t_correction == "reorg" and reorg is not None:
+        reorg = reorg.clone().unsqueeze(0).expand(realizations, n_sites)
+
     if v_time_dependent is not None:
         efull=torch.diagonal(hfull,dim1=-2,dim2=-1)
         v_current = v_time_dependent[0,:,:,:].clone()
         current_v_index=0
         v_next=v_time_dependent[1,:,:,:].clone()
-        h = (v_current  + torch.diag_embed(site_noise[0,:,:].clone()+efull)).to(device=device)
+        if t_correction == "reorg":
+            h = (v_current  + torch.diag_embed(site_noise[0,:,:].clone()+efull-pop*reorg)).to(device=device)
+        else:
+            h = (v_current  + torch.diag_embed(site_noise[0,:,:].clone()+efull)).to(device=device)
     elif constant_v:
-        h = (hfull + torch.diag_embed(site_noise[0,:,:].clone())).to(device=device)
+        if t_correction == "reorg":
+            h = (hfull + torch.diag_embed(site_noise[0,:,:].clone()-pop*reorg)).to(device=device)
+        else:
+            h = (hfull + torch.diag_embed(site_noise[0,:,:].clone())).to(device=device)
     else:
-        h = hfull[0, :, :, :].clone().to(device=device)
+        if t_correction == "reorg":
+            h = (hfull[0, :, :, :].clone()-torch.diag_embed(pop*reorg)).to(device=device)
+        else:
+            h = hfull[0, :, :, :].clone().to(device=device)
     using_cuda = False
     if h.device.type=="cuda":
         using_cuda = True
@@ -134,18 +151,18 @@ def nise_propagate(hfull, realizations, psi0, total_time, dt, temperature,
     # whole batch of inputs
     cold = c
     eold = e
-    psi0 = psi0.repeat(realizations, 1)
-    psi0 = psi0.unsqueeze(-1)
-    pop0 = (psi0[:, :, 0] ** 2)
-    psloc[:, 0, :] = pop0 #Save the population of the first timestep
+
+    psloc[:, 0, :] = pop #Save the population of the first timestep
     #Use the transition Matrix to transfer to the eigenbasis.
     #Bmm is a batched matrix multiplication, so it does the matrix
     #multiplication for all batches at once
+    phi_bin_loc_base = psi0.to(dtype=torch.complex64)
+
     phi_b = cold.transpose(1, 2).to(dtype=torch.complex64).bmm(
                                                 psi0.to(dtype=torch.complex64))
     if save_coherence:
         for i in range(n_sites):
-            coh_loc[:, 0, i, i] = pop0[:, i]
+            coh_loc[:, 0, i, i] = pop[:, i]
     if save_u:
         if use_h5:
             uloc = H5Tensor(shape=(realizations, total_steps_saved, n_sites, n_sites)
@@ -171,12 +188,22 @@ def nise_propagate(hfull, realizations, psi0, total_time, dt, temperature,
                 v_current = v_time_dependent[current_v_index,:,:,:].clone()
                 v_next=v_time_dependent[current_v_index+1,:,:,:].clone()
             remainder=((t*dt)%v_dt)/v_dt
-            h = (v_current*(1-remainder) +v_next*remainder) + torch.diag_embed(
-                site_noise[t,:,:].clone()+efull).to(device=device)
+            if t_correction == "reorg":
+                h = (v_current*(1-remainder) +v_next*remainder) + torch.diag_embed(
+                    site_noise[t,:,:].clone()+efull-pop*reorg).to(device=device)
+            else:
+                h = (v_current*(1-remainder) +v_next*remainder) + torch.diag_embed(
+                    site_noise[t,:,:].clone()+efull).to(device=device)
         elif constant_v:
-            h = (hfull + torch.diag_embed(site_noise[t,:,:].clone())).to(device=device)
+            if t_correction == "reorg":
+                h = (hfull + torch.diag_embed(site_noise[t,:,:].clone()-pop*reorg)).to(device=device)
+            else:
+                h = (hfull + torch.diag_embed(site_noise[t,:,:].clone())).to(device=device)
         else:
-            h = hfull[t, :, :, :].clone().to(device=device)
+            if t_correction == "reorg":
+                h = (hfull[0, :, :, :].clone()-torch.diag_embed(pop*reorg)).to(device=device)
+            else:
+                h = hfull[t, :, :, :].clone().to(device=device)
         #[all realizations : t'th timestep  : all sites : all sites]
         #if using_cuda:
         #    torch.cuda.empty_cache()
@@ -210,10 +237,10 @@ def nise_propagate(hfull, realizations, psi0, total_time, dt, temperature,
         c = c.to(dtype=torch.complex64)
 
         phi_bin_loc_base = c.bmm(phi_b) #Transition to the site basis
+        pop = (phi_bin_loc_base.abs() ** 2)[:, :, 0].real.cpu()
 
         if t % save_interval == 0:
-            psloc[:, t // save_interval, :] = (
-                        (phi_bin_loc_base.abs() ** 2)[:, :, 0] ).real.cpu()
+            psloc[:, t // save_interval, :] = pop
             if save_u:
                 #if t_correction.lower() in ["mlnise", "tnise"]: # 
                 #with fp32 it is best to renormalize the ub matrix
@@ -293,7 +320,7 @@ def apply_t_correction(s, n_sites, realizations, device, e, eold,
     return s_new
 
 def nise_averaging(hfull, realizations, psi0, total_time, dt, temperature,
-                   save_interval=1, t_correction="None",
+                   save_interval=1, t_correction="None", reorg=None,
                    averaging_method="standard", lifetime_factor=5,
                    device="cpu", save_coherence=True, save_u=False,
                    save_multi_pop=False, save_multi_slice=None,
@@ -367,7 +394,7 @@ def nise_averaging(hfull, realizations, psi0, total_time, dt, temperature,
         population, coherence, u = nise_propagate(
             hfull.cpu(), realizations, psi0.to(device), total_time,
             dt, temperature, save_interval=save_interval,
-            t_correction="None", device=device, save_u=True,
+            t_correction="None", reorg=reorg, device=device, save_u=True,
             save_coherence=True, use_h5=use_h5,
             constant_v=constant_v,site_noise=site_noise,
             v_time_dependent=v_time_dependent, v_dt=v_dt
@@ -378,7 +405,7 @@ def nise_averaging(hfull, realizations, psi0, total_time, dt, temperature,
     population, coherence, u = nise_propagate(
         hfull.cpu(), realizations, psi0.to(device), total_time, dt,
         temperature, save_interval=save_interval,
-        t_correction=t_correction, device=device, save_u=save_u or save_multi_slice,
+        t_correction=t_correction, reorg=reorg, device=device, save_u=save_u or save_multi_slice,
         save_coherence=True, mlnise_inputs=mlnise_inputs, mlnise_model=mlnise_model,
         use_h5=use_h5, constant_v=constant_v,site_noise=site_noise,
         v_time_dependent=v_time_dependent, v_dt=v_dt
@@ -405,7 +432,7 @@ def nise_averaging(hfull, realizations, psi0, total_time, dt, temperature,
 def run_nise(h, realizations, total_time, dt, initial_state, temperature,
              spectral_funcs, save_interval=1,save_u=False,save_u_file=None,
              save_multi_pop=False,save_multi_slice=None, save_pop_file=None,
-             t_correction="None", mode="Population", mu=None, absorption_padding=10000,
+             t_correction="None", reorg=None, mode="Population", mu=None, absorption_padding=10000,
              averaging_method="standard", lifetime_factor=5, max_reps=100000,
              mlnise_inputs=None, mlnise_model=None,
              device="cpu", use_h5=False,v_time_dependent=None, v_dt=None,
@@ -585,7 +612,7 @@ def run_nise(h, realizations, total_time, dt, initial_state, temperature,
             pop_avg, coherence_avg, u, lifetimes, multi_pop = nise_averaging(
                 chunk_hfull, chunk_reps, initial_state, total_time, dt,
                 temperature, save_interval=save_interval,
-                t_correction=t_correction, averaging_method=averaging_method,
+                t_correction=t_correction, reorg=reorg, averaging_method=averaging_method,
                 lifetime_factor=lifetime_factor, device=device, save_u=save_u,
                 save_coherence=save_coherence, save_multi_pop=save_multi_pop,
                 save_multi_slice=save_multi_slice, mlnise_inputs=mlnise_inputs,
